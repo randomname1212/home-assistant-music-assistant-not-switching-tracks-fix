@@ -1,0 +1,939 @@
+--- a/music_assistant/models/music_provider.py
++++ b/music_assistant/models/music_provider.py
+@@ -69,6 +69,7 @@
+         LibraryItemSyncDetails,
+         TrackSyncDetails,
+     )
++    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+     from music_assistant.mass import MusicAssistant
+ 
+ CACHE_CATEGORY_PREV_LIBRARY_IDS: Final[int] = 1
+@@ -165,6 +166,34 @@
+         self.limit = limit
+ 
+ 
++class ProviderStreamHeldError(ProviderStreamLimitError):
++    """
++    Raised when another player's playback holds the only source-stream slot.
++
++    A realtime source keeps its slot until its item ends, so waiting for it is
++    pointless: the request is refused at once, naming the player to stop. Callers
++    handle it like any ProviderStreamLimitError.
++    """
++
++    translation_key = "provider_stream_held"
++
++    def __init__(self, provider: MusicProvider, holder_name: str) -> None:
++        """
++        Initialize the provider stream held error.
++
++        :param provider: Provider instance whose source-stream slots are all held.
++        :param holder_name: Display name of the player that holds the slot.
++        """
++        MusicAssistantError.__init__(
++            self,
++            f"{provider.name} is already playing on {holder_name}. Stop playback there first.",
++            translation_key=self.translation_key,
++            translation_args=[provider.name, holder_name],
++        )
++        self.provider_instance = provider.instance_id
++        self.limit = provider.max_concurrent_streams
++
++
+ def describe_sync_error(err: Exception) -> str:
+     """Return a short description of a sync failure, safe to log and to report to clients."""
+     if isinstance(err, MusicAssistantError):
+@@ -204,6 +233,7 @@
+             if max_concurrent_streams is not None
+             else None
+         )
++        self._stream_slot_holders: set[AudioBuffer] = set()
+ 
+     def delivers_normalized_audio(self, streamdetails: StreamDetails) -> bool:
+         """
+@@ -239,12 +269,21 @@
+         """Return whether a source stream can start without waiting."""
+         return self._stream_semaphore is None or not self._stream_semaphore.locked()
+ 
++    @property
++    def stream_slot_holders(self) -> tuple[AudioBuffer, ...]:
++        """Return the audio buffers whose sources hold a source-stream slot right now."""
++        return tuple(self._stream_slot_holders)
++
+     @asynccontextmanager
+-    async def acquire_stream_slot(self, wait_timeout: float | None) -> AsyncGenerator[None]:
++    async def acquire_stream_slot(
++        self, wait_timeout: float | None, holder: AudioBuffer | None = None
++    ) -> AsyncGenerator[None]:
+         """
+         Acquire one source-stream slot for the duration of the context.
+ 
+         :param wait_timeout: Maximum seconds to wait, or None to wait without a timeout.
++        :param holder: The audio buffer the slot is for, listed in ``stream_slot_holders``
++            for as long as it holds the slot.
+         :raises ProviderStreamLimitError: If no slot becomes available before the timeout.
+         """
+         semaphore = self._stream_semaphore
+@@ -259,9 +298,13 @@
+                     await semaphore.acquire()
+         except TimeoutError as err:
+             raise ProviderStreamLimitError(self, wait_timeout) from err
++        if holder is not None:
++            self._stream_slot_holders.add(holder)
+         try:
+             yield
+         finally:
++            if holder is not None:
++                self._stream_slot_holders.discard(holder)
+             semaphore.release()
+ 
+     @property
+--- a/music_assistant/controllers/streams/audio.py
++++ b/music_assistant/controllers/streams/audio.py
+@@ -673,6 +673,7 @@
+         filter_params: list[str] | None = None,
+         chunk_seconds: float = 1.0,
+         source_wait_timeout: float | None = STREAM_SLOT_WAIT_TIMEOUT,
++        holder: AudioBuffer | None = None,
+     ) -> AsyncGenerator[bytes]:
+         """
+         Get audio stream for given media details as raw PCM.
+@@ -688,6 +689,8 @@
+             end-to-end latency low.
+         :param source_wait_timeout: Maximum seconds to wait for a free source-stream slot
+             on the providing music provider, or None to wait without a timeout.
++        :param holder: The audio buffer the slot is for, so the queue layer can see
++            which queue holds it.
+         :raises ProviderStreamLimitError: If the provider has no free slot within the timeout.
+         """
+         media_stream = self._get_media_stream(
+@@ -701,7 +704,7 @@
+         # slot is charged to the account that issued the streamdetails
+         provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
+         stream_slot = (
+-            provider.acquire_stream_slot(source_wait_timeout)
++            provider.acquire_stream_slot(source_wait_timeout, holder=holder)
+             if isinstance(provider, MusicProvider)
+             else nullcontext()
+         )
+@@ -3606,6 +3609,12 @@
+                 if (queue_data := self.mass.player_queues.queue_data_or_none(queue_item.queue_id))
+                 else None
+             )
++            # A real playback start may take the only source slot over from another queue.
++            # Speculative preloads must never do that, so they keep waiting instead.
++            if reason != "prepare_next":
++                await self.mass.player_queues.prepare_source_slot(
++                    streamdetails.provider, queue_item.queue_id
++                )
+             try:
+                 return await AudioBuffer.get_buffer(
+                     mass=self.mass,
+@@ -3614,6 +3623,7 @@
+                     wait_ready=True,
+                     reason=reason,
+                     source_wait_timeout=source_wait,
++                    queue_item_id=queue_item.queue_item_id,
+                     on_complete=partial(
+                         self.mass.player_queues.track_fully_buffered,
+                         queue_item.queue_id,
+--- a/music_assistant/controllers/streams/audio_buffer.py
++++ b/music_assistant/controllers/streams/audio_buffer.py
+@@ -98,6 +98,10 @@
+         """
+         self.pcm_format = pcm_format
+         self.is_realtime = is_realtime
++        # the queue this buffer was made for, and the item it holds audio for, so a
++        # provider can tell which queue holds its source-stream slot
++        self.queue_id: str | None = None
++        self.queue_item_id: str | None = None
+         self.max_size_seconds = (
+             RADIO_BUFFER_SIZE if mode == BufferMode.ROLLING else BUFFER_SIZE_MAP[buffer_size]
+         )
+@@ -423,6 +427,7 @@
+         reason: str = "",
+         source_wait_timeout: float | None = STREAM_SLOT_WAIT_TIMEOUT,
+         on_complete: Callable[[], None] | None = None,
++        queue_item_id: str | None = None,
+     ) -> AudioBuffer:
+         """
+         Get or create an AudioBuffer for the given streamdetails.
+@@ -440,6 +445,8 @@
+             without a timeout.
+         :param on_complete: Called once the source of a newly created buffer has delivered
+             all of its audio. Not called when an existing buffer is reused.
++        :param queue_item_id: The queue item this buffer holds audio for, so the queue
++            layer can tell a speculative preload from the item the player is on.
+         :raises AudioError: If the buffer does not become ready, wrapping the typed
+             producer error (e.g. ProviderStreamLimitError) when there is one.
+         """
+@@ -490,7 +497,12 @@
+                 return existing_buffer
+ 
+         audio_buffer, buffer_seek_seconds = _new_buffer(
+-            mass, streamdetails, seek_position_ms, log_prefix, session_start=reason == "prepare"
++            mass,
++            streamdetails,
++            seek_position_ms,
++            log_prefix,
++            session_start=reason == "prepare",
++            queue_item_id=queue_item_id,
+         )
+ 
+         # start filling from the media stream (seek in seconds for FFmpeg)
+@@ -500,6 +512,7 @@
+             seek_position=buffer_seek_seconds,
+             filter_params=None,
+             source_wait_timeout=source_wait_timeout,
++            holder=audio_buffer,
+         )
+ 
+         audio_buffer.fill(audio_source, source_name=streamdetails.uri, on_complete=on_complete)
+@@ -790,6 +803,7 @@
+     log_prefix: str,
+     *,
+     session_start: bool = False,
++    queue_item_id: str | None = None,
+ ) -> tuple[AudioBuffer, int]:
+     """
+     Create the buffer for the given stream details and attach it to them.
+@@ -800,6 +814,7 @@
+     :param log_prefix: Caller context for logging.
+     :param session_start: Whether this buffer starts a playback session rather than
+         preparing the next item of one.
++    :param queue_item_id: The queue item this buffer holds audio for.
+     :return: The buffer and the position (in seconds) its producer should start at.
+     """
+     # determine buffer size from config
+@@ -879,6 +894,8 @@
+         ready_threshold=ready_threshold,
+         is_realtime=streamdetails.is_realtime,
+     )
++    audio_buffer.queue_id = streamdetails.queue_id
++    audio_buffer.queue_item_id = queue_item_id
+     # align chunk numbering with the actual stream start position so that
+     # get_raw_stream(seek_position_ms) requests the correct chunk number
+     audio_buffer._discarded_chunks = buffer_seek_seconds
+--- a/music_assistant/controllers/player_queues/stream_feeder.py
++++ b/music_assistant/controllers/player_queues/stream_feeder.py
+@@ -18,23 +18,85 @@
+ )
+ from music_assistant_models.errors import (
+     AudioError,
++    InsufficientPermissions,
+     MediaNotFoundError,
+     QueueEmpty,
+ )
+ 
+ from music_assistant.constants import (
++    ATTR_PLAY_ACTION_IN_PROGRESS,
+     VERBOSE_LOG_LEVEL,
+ )
+ from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
+ from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
+-from music_assistant.models.music_provider import MusicProvider
++from music_assistant.models.music_provider import MusicProvider, ProviderStreamHeldError
+ 
+ if TYPE_CHECKING:
++    from collections.abc import Iterator
++
+     from music_assistant_models.queue_item import QueueItem
++
++    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+ 
+ 
+ class StreamFeederMixin(_PlayerQueuesBase):
+     """Feed the player's stream: enqueue the next item, preload/prepare its audio, clean up."""
++
++    async def prepare_source_slot(self, provider_instance: str, queue_id: str) -> None:
++        """
++        Free the only source-stream slot of a provider for a playback start.
++
++        A paused holder is stopped and hands its slot over. A playing realtime
++        holder keeps its slot until its item ends, so the request is refused at
++        once with the holder's name. A buffered holder is left to free its slot
++        within the normal budget, and a speculative preload is released without
++        touching the queue that owns it.
++
++        :param provider_instance: The provider instance a slot is needed on.
++        :param queue_id: The queue that needs the slot.
++        :raises ProviderStreamHeldError: When another player's realtime playback
++            holds the only slot.
++        """
++        provider = self.mass.get_provider(provider_instance, return_unavailable=True)
++        # one realtime holder says nothing about the other slots of a larger budget
++        if not isinstance(provider, MusicProvider) or provider.max_concurrent_streams != 1:
++            return
++        for holder_id, holder in self._held_stream_slots(provider, queue_id):
++            if self._is_paused(holder_id):
++                try:
++                    self._check_player_permission(holder_id)
++                except InsufficientPermissions:
++                    continue
++                async with self.mass.players.get_group_and_player_lock(holder_id):
++                    # re-check under the lock: the holder may have resumed or ended
++                    if not self._is_paused(holder_id) or holder.cancelled:
++                        continue
++                    self.logger.info(
++                        "Stopping paused %s to hand its %s stream to %s",
++                        self._queue_data[holder_id].queue.display_name,
++                        provider.name,
++                        self._queue_data[queue_id].queue.display_name,
++                    )
++                    await self._handle_stop(holder_id)
++                return
++            if self._is_preload_holder(holder_id, holder):
++                # the player has not reached this item yet, so this buffer is not
++                # audible: release it rather than stopping the queue that plays
++                self.logger.debug(
++                    "Releasing the preload of %s to free the only %s stream slot for %s",
++                    holder.queue_item_id,
++                    provider.name,
++                    self._queue_data[queue_id].queue.display_name,
++                )
++                await holder.clear()
++                return
++            if self._is_audibly_playing(holder_id) and holder.is_realtime:
++                raise ProviderStreamHeldError(
++                    provider, self._queue_data[holder_id].queue.display_name
++                )
++            # a buffered source, or a queue that is already stopping, frees its slot
++            # on its own within the normal wait
++            return
+ 
+     def prepare_next_audio_buffer(
+         self, queue_id: str, queue_item_id: str
+@@ -406,6 +468,76 @@
+                 queue_id,
+             )
+ 
++    def _held_stream_slots(
++        self, provider: MusicProvider, queue_id: str
++    ) -> Iterator[tuple[str, AudioBuffer]]:
++        """
++        Yield the other queues whose source holds a slot of the given provider.
++
++        :param provider: The provider instance whose slots may all be taken.
++        :param queue_id: The queue that needs a slot.
++        :return: Pairs of the holding queue id and the buffer holding the slot.
++        """
++        for holder in provider.stream_slot_holders:
++            holder_id = holder.queue_id
++            # a source that has its slot and no audio yet can still fail and give it
++            # back, and one that is being given up only holds it until it has stopped
++            if (
++                holder_id is None
++                or holder_id == queue_id
++                or not holder.ready.is_set()
++                or holder.cancelled
++            ):
++                continue
++            # a stop only releases the audio of a session, so a queue without one
++            # has nothing to hand over
++            queue_data = self._queue_data.get(holder_id)
++            if queue_data is not None and queue_data.session_id is not None:
++                yield holder_id, holder
++
++    def _is_paused(self, queue_id: str) -> bool:
++        """Return whether the queue is paused and its player confirms it is paused on it."""
++        queue_data = self._queue_data.get(queue_id)
++        player = self.mass.players.get_player(queue_id)
++        return bool(
++            queue_data
++            and queue_data.queue.state == PlaybackState.PAUSED
++            and player
++            and player.state.playback_state == PlaybackState.PAUSED
++            and player.state.active_source == queue_id
++        )
++
++    def _is_audibly_playing(self, queue_id: str) -> bool:
++        """
++        Return whether the queue is playing and not in the middle of a play action.
++
++        A queue whose stop or skip is still running reports PLAYING for a moment;
++        treating that as a held stream would refuse a request that is about to get
++        the slot.
++        """
++        queue_data = self._queue_data.get(queue_id)
++        player = self.mass.players.get_player(queue_id)
++        return bool(
++            queue_data
++            and queue_data.queue.state == PlaybackState.PLAYING
++            and not queue_data.queue.extra_attributes.get(ATTR_PLAY_ACTION_IN_PROGRESS)
++            and player
++            and player.state.playback_state == PlaybackState.PLAYING
++        )
++
++    def _is_preload_holder(self, queue_id: str, holder: AudioBuffer) -> bool:
++        """
++        Return whether the buffer is a preload for an item the player has not reached.
++
++        :param queue_id: The queue the buffer belongs to.
++        :param holder: The buffer whose source holds the slot.
++        """
++        queue_data = self._queue_data.get(queue_id)
++        if queue_data is None or holder.queue_item_id is None:
++            return False
++        current_item = queue_data.queue.current_item
++        return current_item is None or holder.queue_item_id != current_item.queue_item_id
++
+     def _single_source_slot_holder(
+         self, streamed_item: QueueItem, next_item: QueueItem
+     ) -> MusicProvider | None:
+--- a/music_assistant/controllers/player_queues/base.py
++++ b/music_assistant/controllers/player_queues/base.py
+@@ -83,6 +83,8 @@
+         def update_next_item_on_player(self, queue_id: str, force: bool = False) -> None: ...
+         def _set_transitioning(self, queue_id: str, value: bool) -> None: ...
+         def _clear(self, queue_id: str, skip_stop: bool = False) -> None: ...
++        def _check_player_permission(self, queue_id: str) -> None: ...
++        async def _handle_stop(self, queue_id: str) -> None: ...
+         async def _cleanup_queue_audio_data(
+             self, queue_id: str, session_id: str | None = None
+         ) -> None: ...
+--- a/music_assistant/translations/en.json
++++ b/music_assistant/translations/en.json
+@@ -301,6 +301,7 @@
+   "common.errors.player_unavailable": "The player is not available.",
+   "common.errors.provider_permission_denied": "The provider denied this action due to insufficient permissions.",
+   "common.errors.provider_stream_limit": "{0} has reached its limit of {1} simultaneous streams. Stop playback on another player and try again.",
++  "common.errors.provider_stream_held": "{0} is already playing on {1}. Stop playback there first.",
+   "common.errors.provider_unavailable": "The provider is currently unavailable.",
+   "common.errors.queue_empty": "The queue is empty.",
+   "common.errors.rate_limited": "Rate limit reached. Please try again later.",
+--- a/music_assistant/strings.json
++++ b/music_assistant/strings.json
+@@ -1207,6 +1207,7 @@
+     "login_failed": "Login failed. Please check your credentials and try again.",
+     "audio_error": "An error occurred while processing audio.",
+     "provider_stream_limit": "{0} has reached its limit of {1} simultaneous streams. Stop playback on another player and try again.",
++    "provider_stream_held": "{0} is already playing on {1}. Stop playback there first.",
+     "queue_empty": "The queue is empty.",
+     "unsupported_feature": "This feature is not supported.",
+     "unsupported_system": "This is not supported on this system.",
+--- a/tests/controllers/streams/test_stream_capacity.py
++++ b/tests/controllers/streams/test_stream_capacity.py
+@@ -100,6 +100,7 @@
+         mass.providers = list(providers.values())
+         mass.get_provider.side_effect = lambda instance, **_kwargs: providers.get(instance)
+     mass.player_queues.queue_data_or_none.return_value = None
++    mass.player_queues.prepare_source_slot = AsyncMock()
+     mass.streams.get_config_value.return_value = -17
+     return mass
+ 
+--- a/tests/controllers/streams/test_stream_capacity_provider_match.py
++++ b/tests/controllers/streams/test_stream_capacity_provider_match.py
+@@ -97,6 +97,7 @@
+     mass.providers = list(providers.values())
+     mass.get_provider.side_effect = lambda instance, **_kwargs: providers.get(instance)
+     mass.player_queues.queue_data_or_none.return_value = None
++    mass.player_queues.prepare_source_slot = AsyncMock()
+     mass.streams.get_config_value.return_value = -17
+     mass.music.providers = list(providers.values())
+     mass.music.tracks.match_provider = AsyncMock(return_value=[])
+--- a/tests/controllers/streams/test_audio_buffer.py
++++ b/tests/controllers/streams/test_audio_buffer.py
+@@ -92,6 +92,7 @@
+     mass = MagicMock()
+     mass.config.get_raw_core_config_value.return_value = BufferSize.BALANCED.value
+     mass.player_queues.get.return_value = queue
++    mass.player_queues.prepare_source_slot = AsyncMock()
+     start_analysis = AsyncMock(return_value=None)
+     mass.streams = SimpleNamespace(
+         audio_analysis=SimpleNamespace(start_analysis=start_analysis),
+@@ -1215,6 +1216,7 @@
+         get_active_queue=lambda _queue_id: None,
+         get_next_item=lambda _queue_id, _item_id: None,
+         prepare_next_audio_buffer=lambda _queue_id, _item_id: None,
++        prepare_source_slot=AsyncMock(),
+         track_fully_buffered=lambda _queue_id, _item_id: None,
+         queue_data_or_none=lambda _queue_id: None,
+     )
+--- a/tests/controllers/streams/test_buffer_session_stamp.py
++++ b/tests/controllers/streams/test_buffer_session_stamp.py
+@@ -78,6 +78,7 @@
+         if session_id is not None
+         else None
+     )
++    mass.player_queues.prepare_source_slot = AsyncMock()
+     mass.get_provider.return_value = MagicMock()
+     return StreamsAudio(mass)
+ 
+--- a/tests/controllers/streams/test_normalization_limiter.py
++++ b/tests/controllers/streams/test_normalization_limiter.py
+@@ -131,6 +131,7 @@
+     test_harness.mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
+     test_harness.mass.config.get_player_config = AsyncMock(return_value=MagicMock())
+     test_harness.mass.player_queues.queue_data_or_none.return_value = None
++    test_harness.mass.player_queues.prepare_source_slot = AsyncMock()
+     return test_harness
+ 
+ 
+--- a/tests/controllers/streams/test_normalization_override.py
++++ b/tests/controllers/streams/test_normalization_override.py
+@@ -82,6 +82,7 @@
+ 
+     controller = StreamsAudio(MagicMock())
+     mass = cast("MagicMock", controller.mass)
++    mass.player_queues.prepare_source_slot = AsyncMock()
+     mass.streams.audio_analysis.get_audio_analysis = AsyncMock(
+         return_value=SimpleNamespace(loudness_integrated=MEASURED_LOUDNESS, loudness_album=None)
+     )
+--- a/tests/controllers/player_queues/test_stream_slot_handover.py
++++ b/tests/controllers/player_queues/test_stream_slot_handover.py
+@@ -0,0 +1,455 @@
++"""
++Unit tests for the cross-queue source-stream-slot hand-over.
++
++These tests deliberately avoid the full server boot (and the platform-specific
++diagnostics/WebRTC imports) by exercising the queue mixin and provider slot
++registry directly.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import logging
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++
++import pytest
++from music_assistant_models.enums import MediaType, PlaybackState
++from music_assistant_models.errors import InsufficientPermissions
++
++from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
++from music_assistant.controllers.player_queues.stream_feeder import StreamFeederMixin
++from music_assistant.controllers.streams.audio import StreamsAudio
++from music_assistant.controllers.streams.audio_buffer import AudioBuffer
++from music_assistant.models.music_provider import (
++    MusicProvider,
++    ProviderStreamHeldError,
++    ProviderStreamLimitError,
++)
++
++
++class _FakeProvider(MusicProvider):
++    """A provider with a real slot semaphore and a controllable holder list."""
++
++    name = "Spotify"
++    instance_id = "spotify--test"
++    max_concurrent_streams = 1
++
++    def __init__(self, holders: tuple[object, ...] = ()) -> None:
++        self._holders = holders
++        self._stream_semaphore = asyncio.BoundedSemaphore(1)
++        self._stream_slot_holders: set[object] = set()
++
++    @property
++    def stream_slot_holders(self) -> tuple[object, ...]:
++        return self._holders
++
++    @stream_slot_holders.setter
++    def stream_slot_holders(self, value: tuple[object, ...]) -> None:
++        self._holders = value
++
++
++class _Holder:
++    """A hashable stand-in for the AudioBuffer a provider lists as a slot holder."""
++
++    def __init__(
++        self,
++        queue_id: str,
++        queue_item_id: str,
++        *,
++        realtime: bool,
++        ready: bool,
++    ) -> None:
++        self.queue_id = queue_id
++        self.queue_item_id = queue_item_id
++        self.ready = asyncio.Event()
++        self.cancelled = False
++        self.is_realtime = realtime
++        self.clear = AsyncMock()
++        if ready:
++            self.ready.set()
++
++
++def _holder(
++    queue_id: str = "player-a",
++    queue_item_id: str = "item-1",
++    *,
++    realtime: bool = True,
++    ready: bool = True,
++) -> _Holder:
++    return _Holder(queue_id, queue_item_id, realtime=realtime, ready=ready)
++
++
++def _queue(
++    state: PlaybackState,
++    *,
++    current_item_id: str = "item-1",
++    action_in_progress: bool = False,
++    display_name: str = "Player A",
++) -> SimpleNamespace:
++    return SimpleNamespace(
++        queue=SimpleNamespace(
++            state=state,
++            display_name=display_name,
++            current_item=SimpleNamespace(queue_item_id=current_item_id),
++            extra_attributes=({ATTR_PLAY_ACTION_IN_PROGRESS: True} if action_in_progress else {}),
++        ),
++        session_id="session-1",
++    )
++
++
++def _player(state: PlaybackState, active_source: str) -> SimpleNamespace:
++    return SimpleNamespace(state=SimpleNamespace(playback_state=state, active_source=active_source))
++
++
++class _Feeder(StreamFeederMixin):
++    """A queue-feeder host with just the collaborators prepare_source_slot needs."""
++
++    def __init__(
++        self,
++        queues: dict[str, SimpleNamespace],
++        players: dict[str, SimpleNamespace],
++        provider: _FakeProvider,
++    ) -> None:
++        self._queue_data = queues
++        self.mass = MagicMock()
++        self.mass.get_provider.return_value = provider
++        self.mass.players.get_player.side_effect = lambda queue_id: players.get(queue_id)
++        self.mass.players.get_group_and_player_lock = _noop_lock
++        self.logger = logging.getLogger("test.stream_slot")
++        self.stopped: list[str] = []
++        self.denied: set[str] = set()
++
++    def _check_player_permission(self, queue_id: str) -> None:
++        if queue_id in self.denied:
++            raise InsufficientPermissions("denied")
++
++    async def _handle_stop(self, queue_id: str) -> None:
++        self.stopped.append(queue_id)
++
++
++@asynccontextmanager
++async def _noop_lock(_queue_id: str):
++    yield
++
++
++def _feeder(
++    holder: _Holder,
++    *,
++    holder_state: PlaybackState = PlaybackState.PAUSED,
++    holder_player_state: PlaybackState = PlaybackState.PAUSED,
++    current_item_id: str = "item-1",
++    action_in_progress: bool = False,
++) -> _Feeder:
++    provider = _FakeProvider((holder,))
++    queues = {
++        "player-a": _queue(
++            holder_state,
++            current_item_id=current_item_id,
++            action_in_progress=action_in_progress,
++        ),
++        "player-b": _queue(PlaybackState.IDLE, display_name="Player B"),
++    }
++    players = {
++        "player-a": _player(holder_player_state, "player-a"),
++        "player-b": _player(PlaybackState.IDLE, "player-b"),
++    }
++    return _Feeder(queues, players, provider)
++
++
++def test_acquire_stream_slot_lists_and_releases_the_holder() -> None:
++    """A buffer is listed only while its source holds the slot."""
++
++    async def scenario() -> None:
++        provider = _FakeProvider()
++        holder = _holder()
++        async with MusicProvider.acquire_stream_slot(provider, 0.1, holder=holder):
++            assert provider._stream_slot_holders == {holder}
++        assert provider._stream_slot_holders == set()
++
++    asyncio.run(scenario())
++
++
++def test_acquire_stream_slot_timeout_does_not_list_the_holder() -> None:
++    """A request that never got a slot must not be treated as a holder."""
++
++    async def scenario() -> None:
++        provider = _FakeProvider()
++        first = _holder(queue_id="player-a")
++        second = _holder(queue_id="player-b")
++        async with MusicProvider.acquire_stream_slot(provider, 0.1, holder=first):
++            with pytest.raises(ProviderStreamLimitError):
++                async with MusicProvider.acquire_stream_slot(provider, 0.01, holder=second):
++                    pass
++            assert provider._stream_slot_holders == {first}
++        assert provider._stream_slot_holders == set()
++
++    asyncio.run(scenario())
++
++
++def test_provider_stream_held_error_names_the_player() -> None:
++    """The fail-fast error must name the player the user has to stop."""
++    provider = _FakeProvider()
++    err = ProviderStreamHeldError(provider, "Player A")
++    assert "already playing on Player A" in str(err)
++    assert "Stop playback there first" in str(err)
++    assert err.provider_instance == "spotify--test"
++    assert err.translation_key == "provider_stream_held"
++    assert err.translation_args == ["Spotify", "Player A"]
++
++
++def test_get_media_stream_registers_the_holder_while_streaming() -> None:
++    """The provider must see the buffer as the slot holder for the stream's lifetime."""
++    mass = MagicMock()
++    provider = _FakeProvider()
++    mass.get_provider.return_value = provider
++    audio = StreamsAudio(mass)
++
++    async def _fake_stream(*_args: object, **_kwargs: object):
++        yield b"audio"
++
++    audio._get_media_stream = _fake_stream  # type: ignore[method-assign]
++    holder = _holder()
++    details = SimpleNamespace(provider="spotify--test")
++
++    async def scenario() -> None:
++        seen: list[set[object]] = []
++        async for _chunk in audio.get_media_stream(details, MagicMock(), holder=holder):
++            seen.append(set(provider._stream_slot_holders))
++        assert seen
++        assert seen[0] == {holder}
++        assert provider._stream_slot_holders == set()
++
++    asyncio.run(scenario())
++
++
++def test_paused_holder_is_stopped_to_hand_over_the_slot() -> None:
++    """Paused playback gives its slot to a new play and resumes later."""
++    holder = _holder()
++    feeder = _feeder(holder)
++
++    asyncio.run(feeder.prepare_source_slot("spotify--test", "player-b"))
++
++    assert feeder.stopped == ["player-a"]
++    holder.clear.assert_not_awaited()
++
++
++def test_playing_realtime_holder_is_refused_without_being_stopped() -> None:
++    """Audible playback is never interrupted; the request fails at once."""
++    holder = _holder()
++    feeder = _feeder(
++        holder,
++        holder_state=PlaybackState.PLAYING,
++        holder_player_state=PlaybackState.PLAYING,
++    )
++
++    with pytest.raises(ProviderStreamHeldError, match="already playing on"):
++        asyncio.run(feeder.prepare_source_slot("spotify--test", "player-b"))
++
++    assert feeder.stopped == []
++    holder.clear.assert_not_awaited()
++
++
++def test_preload_holder_is_released_without_stopping_the_queue() -> None:
++    """A next-track preload is not audible; drop the buffer, keep the queue playing."""
++    holder = _holder(queue_item_id="item-2")
++    feeder = _feeder(
++        holder,
++        holder_state=PlaybackState.PLAYING,
++        holder_player_state=PlaybackState.PLAYING,
++        current_item_id="item-1",
++    )
++
++    asyncio.run(feeder.prepare_source_slot("spotify--test", "player-b"))
++
++    holder.clear.assert_awaited_once()
++    assert feeder.stopped == []
++
++
++def test_stop_in_progress_waits_instead_of_refusing() -> None:
++    """A stop that is still running must not make stop-then-play fail fast."""
++    holder = _holder()
++    feeder = _feeder(
++        holder,
++        holder_state=PlaybackState.PLAYING,
++        holder_player_state=PlaybackState.PLAYING,
++        action_in_progress=True,
++    )
++
++    asyncio.run(feeder.prepare_source_slot("spotify--test", "player-b"))
++
++    assert feeder.stopped == []
++    holder.clear.assert_not_awaited()
++
++
++def test_buffered_holder_keeps_the_normal_wait() -> None:
++    """A source that fills ahead frees its slot on its own; do not refuse it."""
++    holder = _holder(realtime=False)
++    feeder = _feeder(
++        holder,
++        holder_state=PlaybackState.PLAYING,
++        holder_player_state=PlaybackState.PLAYING,
++    )
++
++    asyncio.run(feeder.prepare_source_slot("spotify--test", "player-b"))
++
++    assert feeder.stopped == []
++    holder.clear.assert_not_awaited()
++
++
++def test_permission_denied_does_not_stop_another_users_player() -> None:
++    """A caller who cannot control the holder must not stop it."""
++    holder = _holder()
++    feeder = _feeder(holder)
++    feeder.denied.add("player-a")
++
++    asyncio.run(feeder.prepare_source_slot("spotify--test", "player-b"))
++
++    assert feeder.stopped == []
++
++
++def test_provider_with_spare_slots_is_not_touched() -> None:
++    """Only a provider with a single slot uses the hand-over path."""
++
++    class _MultiProvider(_FakeProvider):
++        max_concurrent_streams = 3
++
++    holder = _holder()
++    provider = _MultiProvider((holder,))
++    queues = {"player-a": _queue(PlaybackState.PAUSED), "player-b": _queue(PlaybackState.IDLE)}
++    players = {
++        "player-a": _player(PlaybackState.PAUSED, "player-a"),
++        "player-b": _player(PlaybackState.IDLE, "player-b"),
++    }
++    feeder = _Feeder(queues, players, provider)
++
++    asyncio.run(feeder.prepare_source_slot("spotify--test", "player-b"))
++
++    assert feeder.stopped == []
++
++
++def test_holder_without_audio_yet_is_not_stopped() -> None:
++    """A source that has not produced audio may still fail and give the slot back."""
++    holder = _holder(ready=False)
++    feeder = _feeder(holder)
++
++    asyncio.run(feeder.prepare_source_slot("spotify--test", "player-b"))
++
++    assert feeder.stopped == []
++
++
++def test_prepare_source_slot_skipped_for_speculative_preload() -> None:
++    """The audio controller must not hand over a slot for prepare_next."""
++    mass = MagicMock()
++    mass.streams.get_config_value.return_value = -17
++    mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(session_id="s1")
++    mass.player_queues.prepare_source_slot = AsyncMock()
++    audio = StreamsAudio(mass)
++
++    details = SimpleNamespace(
++        provider="spotify--test",
++        queue_id="player-b",
++        queue_session_id=None,
++        uri="spotify--test://track/1",
++        media_type=MediaType.TRACK,
++        is_realtime=True,
++        buffer=None,
++        stream_error=False,
++        seek_position=0,
++        fade_in=False,
++        prefer_album_loudness=False,
++    )
++    queue_item = SimpleNamespace(
++        queue_id="player-b",
++        queue_item_id="item-tv",
++        name="Track",
++        media_item=None,
++        streamdetails=details,
++    )
++    audio.get_stream_details = AsyncMock(return_value=details)  # type: ignore[method-assign]
++    buffer = MagicMock(spec=AudioBuffer)
++
++    with pytest.MonkeyPatch.context() as mp:
++        mp.setattr(AudioBuffer, "get_buffer", AsyncMock(return_value=buffer))
++        result = asyncio.run(audio.get_audio_buffer(queue_item, reason="prepare_next"))
++        assert result is buffer
++        mass.player_queues.prepare_source_slot.assert_not_awaited()
++
++
++def test_prepare_source_slot_runs_before_the_buffer_for_a_real_start() -> None:
++    """A real playback start asks the queue layer for the slot first."""
++    mass = MagicMock()
++    mass.streams.get_config_value.return_value = -17
++    mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(session_id="s1")
++    mass.player_queues.prepare_source_slot = AsyncMock()
++    audio = StreamsAudio(mass)
++
++    details = SimpleNamespace(
++        provider="spotify--test",
++        queue_id="player-b",
++        queue_session_id=None,
++        uri="spotify--test://track/1",
++        media_type=MediaType.TRACK,
++        is_realtime=True,
++        buffer=None,
++        stream_error=False,
++        seek_position=0,
++        fade_in=False,
++        prefer_album_loudness=False,
++    )
++    queue_item = SimpleNamespace(
++        queue_id="player-b",
++        queue_item_id="item-tv",
++        name="Track",
++        media_item=None,
++        streamdetails=details,
++    )
++    audio.get_stream_details = AsyncMock(return_value=details)  # type: ignore[method-assign]
++    buffer = MagicMock(spec=AudioBuffer)
++
++    with pytest.MonkeyPatch.context() as mp:
++        mp.setattr(AudioBuffer, "get_buffer", AsyncMock(return_value=buffer))
++        result = asyncio.run(audio.get_audio_buffer(queue_item, reason="prepare"))
++        assert result is buffer
++        mass.player_queues.prepare_source_slot.assert_awaited_once_with("spotify--test", "player-b")
++
++
++def test_provider_stream_held_is_not_swallowed_by_the_capacity_loop() -> None:
++    """The fail-fast error must reach the caller, not become a capacity retry."""
++    mass = MagicMock()
++    mass.streams.get_config_value.return_value = -17
++    mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(session_id="s1")
++    mass.player_queues.prepare_source_slot = AsyncMock(
++        side_effect=ProviderStreamHeldError(_FakeProvider(), "Player A")
++    )
++    audio = StreamsAudio(mass)
++
++    details = SimpleNamespace(
++        provider="spotify--test",
++        queue_id="player-b",
++        queue_session_id=None,
++        uri="spotify--test://track/1",
++        media_type=MediaType.TRACK,
++        is_realtime=True,
++        buffer=None,
++        stream_error=False,
++        seek_position=0,
++        fade_in=False,
++        prefer_album_loudness=False,
++    )
++    queue_item = SimpleNamespace(
++        queue_id="player-b",
++        queue_item_id="item-tv",
++        name="Track",
++        media_item=None,
++        streamdetails=details,
++    )
++    audio.get_stream_details = AsyncMock(return_value=details)  # type: ignore[method-assign]
++    buffer = MagicMock(spec=AudioBuffer)
++
++    with pytest.MonkeyPatch.context() as mp:
++        mp.setattr(AudioBuffer, "get_buffer", AsyncMock(return_value=buffer))
++        with pytest.raises(ProviderStreamHeldError):
++            asyncio.run(audio.get_audio_buffer(queue_item, reason="prepare"))
++        AudioBuffer.get_buffer.assert_not_awaited()
