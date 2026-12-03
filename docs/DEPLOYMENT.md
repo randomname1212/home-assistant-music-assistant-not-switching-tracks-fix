@@ -11,7 +11,7 @@ git -C /path/to/music-assistant-server apply --check /path/to/spotify_stream_slo
 git -C /path/to/music-assistant-server apply /path/to/spotify_stream_slot_handover.patch
 ```
 
-Target: **2.10.14**. Do not apply blindly to 2.11; that branch has a different
+Target: **2.10.14 and 2.10.15**. Do not apply blindly to 2.11; that branch has a different
 `stream_slot_holder` design. No database migration is required.
 
 ## 2. Build a test add-on (recommended for a permanent deployment)
@@ -60,13 +60,13 @@ in [LIVE_TEST.md](LIVE_TEST.md).
 ## 5. Rollback
 
 - Source: `git apply -R patches/spotify_stream_slot_handover.patch`.
-- Add-on: reinstall the official 2.10.14 add-on, or restore the five original files and
+- Add-on: reinstall the official 2.10.14/2.10.15 add-on, or restore the five original files and
   `translations/en.json` and restart.
 - No database/schema state is changed by the patch, so there is no data rollback.
 
 ## 6. Compatibility
 
-- Tested: Music Assistant server **2.10.14**.
+- Tested: Music Assistant server **2.10.14 and 2.10.15**.
 - The patch may apply to nearby 2.10.x, but that is untested.
 - 2.11 has a larger reworked slot-holder design; adapt rather than apply.
 - Python 3.14 is the project's pinned runtime.

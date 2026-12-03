@@ -48,7 +48,7 @@ pipeline/Lokalise and may add structured `data` for the holder.
 
 ## Compatibility
 
-- Target: Music Assistant server **2.10.14**.
+- Target: Music Assistant server **2.10.14 and 2.10.15** (both tested).
 - Nearby 2.10.x may apply but is untested.
 - 2.11 has a different `stream_slot_holder` design; do not apply without adapting.
 - Not a Home Assistant integration or HACS package.

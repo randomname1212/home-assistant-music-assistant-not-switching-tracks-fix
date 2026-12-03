@@ -74,6 +74,22 @@ The five original source files were copied back from the host backup, and the or
 six hashes matched the pristine 2.10.14 tree, and the temporary host files were removed.
 Playback was stopped afterward.
 
+## 2.10.15 re-test (2026-12-03)
+
+The add-on updated to **2.10.15**. The five patched Python files are byte-identical between
+2.10.14 and 2.10.15; only `translations/en.json` changed (new release strings). The same patch
+applied cleanly. Live results:
+
+| Scenario | Result |
+|---|---|
+| Player A playing → pause → play Player B | HTTP 200; log `Stopping paused Player A …`; playback started ~3.6 s after the request; no 15 s error |
+| Player B playing → start Player A | **2.94 s** to HTTP 500: `Spotify is already playing on Player B. Stop playback there first.`; Player B kept playing |
+| Production script | HTTP 200; Player A played; playback ~3.0 s after the play request; 19.90 s total because the script stops three players and powers/switches the receiver |
+
+The patch was left applied to the running 2.10.15 container for evaluation. A normal add-on
+restart/update recreates the container and reverts it. The original 2.10.15 files were backed up
+locally; playback was stopped after the test.
+
 ## Not tested live
 
 - two Spotify provider instances on one account (single account; not a safe/meaningful test)

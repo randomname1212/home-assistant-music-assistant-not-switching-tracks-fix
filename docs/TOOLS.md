@@ -17,7 +17,7 @@
 | OpenSSH client (live test) | Windows OpenSSH | `C:\Windows\System32\OpenSSH\ssh.exe`, `scp.exe` |
 | Docker CLI (live test) | HA host | `docker` on the Home Assistant host |
 | Home Assistant | 2026.11.3 | `http://<home-assistant>:8123` |
-| Music Assistant | 2.10.14 | add-on `<music-assistant-addon>`, image `ghcr.io/music-assistant/server:2.10.14` |
+| Music Assistant | 2.10.14 / 2.10.15 | add-on `<music-assistant-addon>`, image `ghcr.io/music-assistant/server` |
 
 The live container's code path:
 
@@ -33,7 +33,7 @@ Docker access. The SSH private key is deliberately **not** included in this repo
 Minimum:
 
 - Git (or `patch`) to apply the unified diff;
-- a clean Music Assistant server 2.10.14 source checkout;
+- a clean Music Assistant server 2.10.14 or 2.10.15 source checkout;
 - a text editor only if you need to resolve context.
 
 To run the tests:
@@ -65,7 +65,7 @@ not required to apply the patch; the result is the checked-in unified diff.
 ## Commands to apply and test
 
 ```bash
-# from a clean music-assistant/server 2.10.14 checkout
+# from a clean music-assistant/server 2.10.14 or 2.10.15 checkout
 git apply --check /path/to/spotify_stream_slot_handover.patch
 git apply /path/to/spotify_stream_slot_handover.patch
 

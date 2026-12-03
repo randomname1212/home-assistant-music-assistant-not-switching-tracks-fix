@@ -31,6 +31,24 @@ The queue controller now calls `prepare_source_slot()`, so the following test mo
 - `test_normalization_limiter.py`
 - `test_normalization_override.py`
 
+## 2.10.15 compatibility (2026-12-03)
+
+- The five patched Python files (`music_provider.py`, `audio.py`, `audio_buffer.py`,
+  `stream_feeder.py`, `base.py`) are **byte-identical** between 2.10.14 and 2.10.15.
+- `strings.json` is identical; `translations/en.json` differs only by new 2.10.15 release strings.
+- The same patch applies cleanly to a pristine 2.10.15 tree (`git apply --check` exit 0).
+- Targeted regression suite on patched 2.10.15: **144 passed**.
+
+Live re-test on 2.10.15 (2026-12-03):
+
+- paused Player A → play Player B: HTTP 200, hand-over log, playback started ~3.6 s after the
+  request;
+- Player B playing → start Player A: **2.94 s** to the named refusal; Player B kept playing;
+- production script: HTTP 200, playback ~3.0 s after the play request.
+
+The patch was applied to the running 2.10.15 container for this re-test. A normal add-on
+restart/update recreates the container and reverts it.
+
 ## Local results (2.10.14, Python 3.14.10)
 
 Targeted regression suite (new tests + queue/replacement + capacity/provider matching + audio

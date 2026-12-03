@@ -1,6 +1,6 @@
 # Fix for Home Assistant Music Assistant not switching tracks
 
-A community patch for **Music Assistant server 2.10.14** that stops a Spotify track change
+A community patch for **Music Assistant server 2.10.14 and 2.10.15** that stops a Spotify track change
 from waiting 15 seconds and failing when another queue already holds the account's single
 Soloist stream. The patch is provider-agnostic but was designed and tested against Spotify.
 
@@ -135,7 +135,7 @@ repository by this session.
 
 Prerequisites:
 
-- a clean **Music Assistant server 2.10.14** source checkout;
+- a clean **Music Assistant server 2.10.14 or 2.10.15** source checkout;
 - Git (or `patch`);
 - Python 3.14 and the project test dependencies if you want to run the tests.
 
@@ -154,8 +154,9 @@ PowerShell:
 ```
 
 Do **not** apply this patch blindly to 2.11: that branch has a larger reworked
-`stream_slot_holder`/`ProviderStreamHeldError` design. This patch targets the 2.10.14 stable
-source. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for building a test add-on.
+`stream_slot_holder`/`ProviderStreamHeldError` design. This patch targets the 2.10 stable line and
+was tested on **2.10.14 and 2.10.15**. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for building
+a test add-on.
 
 ## Test it
 
@@ -175,7 +176,7 @@ PowerShell:
 .\scripts\run_tests.ps1 -ServerRoot C:\path\to\music-assistant-server
 ```
 
-Expected on 2.10.14: the new hand-over tests and the capacity tests pass. The full targeted
+Expected on 2.10.14/2.10.15: the new hand-over tests and the capacity tests pass. The full targeted
 regression suite run during development was **144 passed**; the whole `player_queues` folder was
 **601 passed**. See [docs/TESTING.md](docs/TESTING.md).
 
@@ -193,6 +194,20 @@ with Player A and Player B, both via AirPlay:
 - The five source files and the translation were restored; all six hashes matched pristine
   2.10.14.
 
+On **2026-12-03** the add-on updated to **2.10.15**. The five patched Python files are
+byte-identical between 2.10.14 and 2.10.15; only `translations/en.json` changed (new release
+strings), and the same patch applied cleanly. Retest:
+
+- paused Player A → play Player B: HTTP 200, hand-over log, playback started ~3.6 s after the
+  request;
+- Player B playing → start Player A: **2.94 s** to the named refusal; Player B kept playing;
+- production script: HTTP 200, playback ~3.0 s after the play request;
+- 144 targeted tests passed on a patched 2.10.15 tree.
+
+The patch is currently applied to the running 2.10.15 container for evaluation. A normal add-on
+restart/update recreates the container and reverts it; use the built add-on route for a permanent
+deployment. The original 2.10.15 files are kept locally for rollback.
+
 The full timeline, the `docker restart` vs `ha addons restart` pitfall, and the translation bug
 found during the live run are in [docs/LIVE_TEST.md](docs/LIVE_TEST.md).
 
@@ -208,16 +223,16 @@ Reference environment (full paths are in [docs/TOOLS.md](docs/TOOLS.md)):
 | Ruff | 0.15.22 (lint + format) |
 | Git | 2.56.1 |
 | Home Assistant | 2026.11.3 |
-| Music Assistant | 2.10.14 add-on/server |
-| SSH / Docker | temporary live test on the HA host; restored afterward |
+| Music Assistant | 2.10.14 / 2.10.15 add-on/server |
+| SSH / Docker | temporary live test on the HA host; 2.10.15 patch currently applied for evaluation |
 
 To apply the fix you need Git/`patch`, Python 3.14, and the Music Assistant build/add-on tooling
 if you want to deploy it. The patch has no database or schema changes.
 
 ## Compatibility and limitations
 
-- Target: **Music Assistant server 2.10.14** (the installed add-on version at investigation time).
-- Nearby 2.10.x may apply, but only 2.10.14 was tested.
+- Target: **Music Assistant server 2.10.14 and 2.10.15** (both tested).
+- Nearby 2.10.x may apply, but only 2.10.14 and 2.10.15 were tested.
 - 2.11 has a different stream-slot design; do not apply this patch there without adapting it.
 - Not a Home Assistant custom integration or HACS package; it is a server patch.
 - Two Spotify provider instances on one account are **not** handled; the semaphore is

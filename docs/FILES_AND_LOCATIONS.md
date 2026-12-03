@@ -2,7 +2,7 @@
 
 ## Patch target
 
-- Music Assistant server **2.10.14**
+- Music Assistant server **2.10.14 and 2.10.15** (both tested; the five patched Python files are identical in both)
 - Patch paths are relative to the `music-assistant/server` source root.
 - The patch is source-only: no database schema, migration, asset, or configuration change.
 
